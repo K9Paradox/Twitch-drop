@@ -332,8 +332,8 @@ function stopTicker() {
 }
 
 /* --------------------------------------------------------------- loaders */
-async function loadDrops() {
-    const res = await request("p:getCurrentDrops");
+async function loadDrops(forceRefresh = false) {
+    const res = await request("p:getCurrentDrops", forceRefresh ? { forceRefresh: true } : undefined);
     if (isFailed(res)) {
         if (!loaded.claimed) renderListError($("#claimedInventoryList"), errorText(res, "Could not load claimed rewards."), "drops");
         return false;
@@ -1507,7 +1507,7 @@ function moveQueueGame(game, delta) {
 /* ------------------------------------------------------------ actions */
 async function syncRewards() {
     const btn = $("#refreshRewardsBtn").prop("disabled", true);
-    const ok = await loadDrops();
+    const ok = await loadDrops(true);
     btn.prop("disabled", false);
     showToast(ok ? "Rewards synced with Twitch" : "Sync failed", ok ? "success" : "error");
 }

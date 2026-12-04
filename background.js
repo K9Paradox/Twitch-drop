@@ -159,6 +159,8 @@ function clearGameCooldown(gameName) {
 let isAdvancingQueue = false;
 let isRunningCampaign = false;
 let isCreatingCampaign = false;
+let lastNewCampaignDiscoveryAt = 0;
+const NEW_CAMPAIGN_DISCOVERY_THROTTLE_MS = 60 * 1000;
 let lastAuthStateKey = "";
 let rejectedOAuthToken = null;
 let extStats = {
@@ -840,14 +842,90 @@ function isDropItemClaimedStrict(item, eventDropsList) {
     if (!eventDropsList || eventDropsList.length === 0) return false;
 
     const itemId = (item.id || "").toLowerCase();
-    const benefitId = (item.benefitId || "").toLowerCase();
+    const rawBenefitId = item.benefitId || extractBenefitInfo(item).benefitId || "";
+    const benefitId = rawBenefitId.toLowerCase();
 
     for (const evt of eventDropsList) {
         if (!evt) continue;
         const evtId = (evt.id || "").toLowerCase();
-        if (evtId && (evtId === itemId || evtId === benefitId)) return true;
+        const evtBenefitId = (evt.benefitId || "").toLowerCase();
+        if (evtId && ((itemId && evtId === itemId) || (benefitId && evtId === benefitId))) return true;
+        if (evtBenefitId && ((itemId && evtBenefitId === itemId) || (benefitId && evtBenefitId === benefitId))) return true;
     }
     return false;
+}
+
+async function hasUnfarmedCampaignsForGame(gameName, campaigns, inventory, now = getTwitchNow(), knownCampaigns = []) {
+    if (!gameName || !Array.isArray(campaigns) || campaigns.length === 0) return false;
+
+    const matching = campaigns.filter(c =>
+        c && c.game &&
+        areGameNamesMatching(c.game.displayName || c.game.name, gameName) &&
+        isCampaignActiveWithDrops(c, now, inventory)
+    );
+    if (matching.length === 0) return false;
+
+    const eventDropsList = Array.isArray(inventory?.gameEventDrops) ? inventory.gameEventDrops : [];
+    const inProgressList = Array.isArray(inventory?.dropCampaignsInProgress) ? inventory.dropCampaignsInProgress : [];
+    const completedKnownIds = new Set(
+        (Array.isArray(knownCampaigns) ? knownCampaigns : [])
+            .filter(c => c && c.id && !isCampaignFarmable(c, now))
+            .map(c => c.id)
+    );
+
+    const dropIsFarmable = (drop, inProgCamp) => {
+        if (!drop) return false;
+        const dropEnd = drop.endAt ? new Date(drop.endAt).getTime() : (drop.endsAt ? new Date(drop.endsAt).getTime() : NaN);
+        if (!Number.isNaN(dropEnd) && dropEnd <= now) return false;
+        const inProgDrop = inProgCamp?.timeBasedDrops?.find(d => d && d.id === drop.id);
+        const isClaimed = Boolean(drop.self?.isClaimed || inProgDrop?.self?.isClaimed) || isDropItemClaimedStrict(drop, eventDropsList);
+        if (isClaimed) return false;
+        const watched = Math.max(drop.self?.currentMinutesWatched || 0, inProgDrop?.self?.currentMinutesWatched || 0);
+        const req = drop.requiredMinutesWatched || drop.reqTime || 60;
+        return req <= 0 || watched < req;
+    };
+
+    const idsNeedingDetails = [];
+    for (const c of matching) {
+        const inProgCamp = c.id ? inProgressList.find(p => p && p.id === c.id) : null;
+        if (Array.isArray(c.timeBasedDrops) && c.timeBasedDrops.length > 0) {
+            if (c.timeBasedDrops.some(d => dropIsFarmable(d, inProgCamp))) {
+                return true;
+            }
+            continue;
+        }
+        if (inProgCamp && Array.isArray(inProgCamp.timeBasedDrops) && inProgCamp.timeBasedDrops.length > 0) {
+            if (inProgCamp.timeBasedDrops.some(d => dropIsFarmable(d, inProgCamp))) {
+                return true;
+            }
+        }
+        if (c.id) {
+            idsNeedingDetails.push(c.id);
+        }
+    }
+
+    if (idsNeedingDetails.length > 0 && client && typeof client.getDropCampaignDetails === "function") {
+        const details = await client.getDropCampaignDetails(idsNeedingDetails).catch(() => null);
+        if (Array.isArray(details) && details.length > 0) {
+            let inspectedAny = false;
+            for (const entry of details) {
+                const dropCamp = entry?.data?.user?.dropCampaign || entry?.data?.dropCampaign || entry?.user?.dropCampaign || entry?.dropCampaign;
+                if (!dropCamp || !Array.isArray(dropCamp.timeBasedDrops) || dropCamp.timeBasedDrops.length === 0) continue;
+                inspectedAny = true;
+                const inProgCamp = dropCamp.id ? inProgressList.find(p => p && p.id === dropCamp.id) : null;
+                if (dropCamp.timeBasedDrops.some(d => dropIsFarmable(d, inProgCamp))) {
+                    return true;
+                }
+            }
+            if (inspectedAny) {
+                return false;
+            }
+        }
+    }
+
+    // Fallback if DropCampaignDetails omitted timeBasedDrops or transiently failed:
+    // treat any brand-new campaign ID not already known-completed as farmable.
+    return matching.some(c => c.id && !completedKnownIds.has(c.id));
 }
 
 function syncCampaignProgressWithInventory(inventory) {
@@ -1265,6 +1343,21 @@ async function handleWatchdogTick() {
 
                 if (isDone && isAllCampaignsDone(activeStream.campaigns, now)) {
                     const gameName = activeStream.campaign.game ? activeStream.campaign.game.name : "Target Game";
+                    const wasManual = Boolean(activeStream.campaign?.isManual);
+
+                    // Before declaring completion, check if Twitch released a new campaign for the same game while farming
+                    try {
+                        const rawCamps = await client.getAllDropCampaigns().catch(() => client.getDropCampaigns().catch(() => []));
+                        const allCamps = mergeCampaignsWithInventory(rawCamps, inventory);
+                        const hasNextForSameGame = await hasUnfarmedCampaignsForGame(gameName, allCamps, inventory, now, activeStream.campaigns);
+                        if (hasNextForSameGame) {
+                            console.log(`[Watchdog] New drop campaign detected for ${gameName} upon completion! Seamlessly switching...`);
+                            clearGameCooldown(gameName);
+                            await createCampaign(gameName, wasManual);
+                            return;
+                        }
+                    } catch (e) {}
+
                     const allClaimed = activeStream.campaigns.every(c =>
                         (c.items && c.items.length > 0)
                             ? c.items.every(i => (i.self && i.self.isClaimed) || (i.self && i.self.currentMinutesWatched >= (i.reqTime || 60)))
@@ -1974,8 +2067,8 @@ chrome.runtime.onMessage.addListener((message, sender, _sendResponse) => {
                     try {
                         currentInventory = await client.getInventory().catch(() => null);
                         await refreshSyntheticCampaignDetails(currentInventory).catch(() => {});
-                        if (activeStream.campaign && activeStream.campaign !== "none" && activeStream.campaigns) {
-                            if (currentInventory) {
+                        if (activeStream.campaign && activeStream.campaign !== "none") {
+                            if (activeStream.campaigns && currentInventory) {
                                 const isDone = syncCampaignProgressWithInventory(currentInventory);
                                 if (isDone && activeStream.campaign && isAllCampaignsDone(activeStream.campaigns, getTwitchNow())) {
                                     activeStream.campaign.isCompleted = true;
@@ -1993,6 +2086,16 @@ chrome.runtime.onMessage.addListener((message, sender, _sendResponse) => {
                                 if (session && applyDropSessionProgress(session)) {
                                     await saveState(["activeStream"]);
                                     updateBadgeUI();
+                                }
+                            } else if (
+                                extEnabled &&
+                                (activeStream.campaign.isCompleted || activeStream.campaign.status === "completed" || activeStream.campaign.status === "no_active_drops")
+                            ) {
+                                const forceRefresh = Boolean(message.data?.forceRefresh);
+                                const nowMs = Date.now();
+                                if (forceRefresh || (nowMs - lastNewCampaignDiscoveryAt >= NEW_CAMPAIGN_DISCOVERY_THROTTLE_MS)) {
+                                    lastNewCampaignDiscoveryAt = nowMs;
+                                    await checkForDrops().catch(() => {});
                                 }
                             }
                         }
@@ -2936,6 +3039,30 @@ async function checkForDrops() {
             const now = getTwitchNow();
             const localNow = Date.now();
 
+            const currentGame = (activeStream.campaign && activeStream.campaign !== "none")
+                ? (activeStream.campaign.game?.name || null)
+                : null;
+            const isCurrentTerminal = Boolean(
+                currentGame &&
+                (activeStream.campaign.isCompleted || activeStream.campaign.status === "completed" || activeStream.campaign.status === "no_active_drops")
+            );
+            const existingKnownIds = new Set(
+                (Array.isArray(activeStream.campaigns) ? activeStream.campaigns : [])
+                    .map(sc => sc?.id)
+                    .filter(Boolean)
+            );
+
+            // If user manually selected a game that finished/had no active drops, check if a new campaign was released for it
+            if (isCurrentTerminal && activeStream.campaign.isManual) {
+                const hasNewManualCampaign = await hasUnfarmedCampaignsForGame(currentGame, campaigns, inventory, now, activeStream.campaigns);
+                if (hasNewManualCampaign) {
+                    console.log(`[ManualCampaign] New drop campaign detected for ${currentGame}! Refreshing...`);
+                    clearGameCooldown(currentGame);
+                    await createCampaign(currentGame, true);
+                    return;
+                }
+            }
+
             // If all queued games are in cooldown, reset cooldowns so we can re-evaluate
             const queuedCooldownCount = autoDropGames.filter(g => isGameOnCooldown(g, localNow)).length;
 
@@ -2949,7 +3076,13 @@ async function checkForDrops() {
                 const gameName = campaign.game.displayName || campaign.game.name;
                 const queueIdx = autoDropGames.findIndex(g => areGameNamesMatching(g, gameName));
                 if (queueIdx !== -1 && isCampaignActiveWithDrops(campaign, now, inventory)) {
-                    if (isGameOnCooldown(gameName, localNow)) {
+                    const isBrandNewForCurrent = Boolean(
+                        isCurrentTerminal &&
+                        areGameNamesMatching(currentGame, gameName) &&
+                        campaign.id &&
+                        !existingKnownIds.has(campaign.id)
+                    );
+                    if (isGameOnCooldown(gameName, localNow) && !isBrandNewForCurrent) {
                         continue;
                     }
 
@@ -2976,7 +3109,28 @@ async function checkForDrops() {
 
             if (gamesToRun.length !== 0) {
                 gamesToRun.sort((a, b) => (a.queueIdx - b.queueIdx) || (a.endsAt - b.endsAt));
-                await createCampaign(gamesToRun[0].game, false);
+                for (const candidate of gamesToRun) {
+                    if (isCurrentTerminal && areGameNamesMatching(candidate.game, currentGame)) {
+                        const reallyHasNew = await hasUnfarmedCampaignsForGame(candidate.game, campaigns, inventory, now, activeStream.campaigns);
+                        if (!reallyHasNew) {
+                            continue;
+                        }
+                    }
+                    clearGameCooldown(candidate.game);
+                    await createCampaign(candidate.game, false);
+                    return;
+                }
+            }
+
+            // Even if not in autoDropGames (or queue had no other farmable games), re-check the current completed game for newly released campaigns
+            if (isCurrentTerminal && !activeStream.campaign.isManual) {
+                const hasNewForCurrent = await hasUnfarmedCampaignsForGame(currentGame, campaigns, inventory, now, activeStream.campaigns);
+                if (hasNewForCurrent) {
+                    console.log(`[CampaignRefresh] New drop campaign detected for ${currentGame}! Refreshing...`);
+                    clearGameCooldown(currentGame);
+                    await createCampaign(currentGame, false);
+                    return;
+                }
             } else if (activeStream.campaign?.isManual && activeStream.campaign?.status === "nostream") {
                 const gameName = activeStream.campaign.game?.name;
                 if (!isGameOnCooldown(gameName, localNow)) {
